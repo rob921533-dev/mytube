@@ -1,166 +1,228 @@
-name: Build MyTube
+name: Build DSiTube
 on:
   push:
   workflow_dispatch:
     inputs:
-      link:
-        description: "Direct video link (.mp4). Empty = demo clip"
-        required: false
+      link: {description: "Optional direct .mp4 link to convert", required: false}
+      name: {description: "Video name", default: "video"}
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Convert the video
-        env:
-          LINK: ${{ github.event.inputs.link }}
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-          mkdir -p nitrofiles source
-          if [ -n "$LINK" ]; then
-            curl -fL --max-filesize 200M -o in.mp4 "$LINK"
-          else
-            ffmpeg -loglevel error -f lavfi -i testsrc=size=256x192:rate=10 \
-              -f lavfi -i sine=frequency=440 -t 10 -pix_fmt yuv420p in.mp4
-          fi
-          ffmpeg -loglevel error -i in.mp4 -t 60 -an \
-            -vf "fps=10,scale=128:96:force_original_aspect_ratio=decrease,pad=128:96:(ow-iw)/2:(oh-ih)/2" \
-            -pix_fmt bgr555le -f rawvideo nitrofiles/video.raw
-          ffmpeg -loglevel error -i in.mp4 -t 60 -vn -ac 1 -ar 11025 \
-            -f s8 nitrofiles/audio.raw || head -c 4 /dev/zero > nitrofiles/audio.raw
-          ls -l nitrofiles
       - name: Write the app
         run: |
+          mkdir -p source
           cat > source/main.c <<'EOF'
           #include <nds.h>
-          #include <filesystem.h>
+          #include <fat.h>
           #include <stdio.h>
           #include <stdlib.h>
-          #define FB (128 * 96)
+          #include <malloc.h>
+          #include <string.h>
+          #include <dirent.h>
+          #include <sys/stat.h>
+          #define W 128
+          #define FB (W*96)
           #define RATE 11025
-          static u16 frame[FB];
+          #define MAXA (RATE*60)
+          #define PAGES 30
+          #define MAXF 64
+          static u16 frame[FB], *pages, *gfx;
+          static u16 cam[256*192] ALIGN(32);
+          static s16 mic[2048] ALIGN(32);
           static s8 *audio;
-          static int alen, snd = -1;
+          static volatile int alen;
+          static char names[MAXF][64];
 
-          static void play_from(int ms) {
-              if (snd >= 0) soundKill(snd);
-              snd = -1;
-              int off = (int)((long long)ms * RATE / 1000) & ~3;
-              if (off < alen - 4)
-                  snd = soundPlaySample(audio + off, SoundFormat_8Bit,
-                                        alen - off, RATE, 127, 64, false, 0);
+          static void show(const u16 *f){ for(int i=0;i<FB;i++) gfx[i]=f[i]|BIT(15); }
+          static int tick(void){ swiWaitForVBlank(); scanKeys(); return keysDown(); }
+          static void msg(const char *s){ consoleClear(); printf("%s\n\nPress A",s); while(pmMainLoop() && !(tick()&KEY_A)); }
+
+          static void onMic(void *d,int len){
+              DC_InvalidateRange(d,len);
+              s16 *s=d;
+              for(int i=0;i<len/2 && alen<MAXA;i++) audio[alen++]=s[i]>>8;
+          }
+          /* new file: header is written last, once the sizes are known */
+          static FILE *newVideo(void){
+              char p[64]; struct stat st; int n=1;
+              do sprintf(p,"/dsitube/my%03d.dtv",n++); while(!stat(p,&st));
+              FILE *f=fopen(p,"wb");
+              if(f){ u32 h[3]={0}; fwrite(h,4,3,f); }
+              alen=0; return f;
+          }
+          static void endVideo(FILE *f,u32 frames){
+              u32 h[3]={0x31565444,frames,alen};
+              int ok=fwrite(audio,1,alen,f)==(size_t)alen;
+              rewind(f); fwrite(h,4,3,f);
+              if(fclose(f)) ok=0;
+              msg(ok?"Saved to your library!":"Save failed. SD full?");
+          }
+          static void micStart(void){ soundMicPowerOn(); soundMicRecord(mic,sizeof(mic),MicFormat_12Bit,RATE,onMic); }
+          static void micStop(void){ soundMicOff(); soundMicPowerOff(); }
+
+          static void camera(void){
+              if(!isDSiMode()||!cameraInit()){ msg("Camera needs a DSi/3DS with\nDSi mode on in TWiLight."); return; }
+              CameraDevice dev=CAMERA_OUTER; cameraSelect(dev);
+              FILE *f=NULL; u32 n=0;
+              consoleClear(); printf("CAMERA\n\nA: start / stop (with voice)\nSELECT: flip camera\nB: back");
+              while(pmMainLoop()){
+                  int k=tick();
+                  if(!cameraTransferActive()){
+                      DC_InvalidateRange(cam,sizeof(cam));
+                      for(int y=0;y<96;y++) for(int x=0;x<W;x++) frame[y*W+x]=cam[y*512+x*2];
+                      show(frame);
+                      DC_FlushRange(cam,sizeof(cam));
+                      cameraStartTransfer(cam,MCUREG_APT_SEQ_CMD_PREVIEW,1);
+                  }
+                  if(k&KEY_SELECT){ cameraStopTransfer(); dev=dev==CAMERA_OUTER?CAMERA_INNER:CAMERA_OUTER; cameraSelect(dev); }
+                  if(!f && (k&KEY_A)){ f=newVideo(); n=0; if(f){ micStart(); printf("\n\nREC..."); } }
+                  else if(f && ((k&(KEY_A|KEY_B))||alen>=MAXA)){ micStop(); cameraStopTransfer(); endVideo(f,n); break; }
+                  else if(k&KEY_B) break;
+                  if(f) while(n*(RATE/10)<(u32)alen){ fwrite(frame,2,FB,f); n++; }
+              }
+              cameraStopTransfer(); cameraDeinit();
           }
 
-          int main(void) {
-              videoSetMode(MODE_5_2D);
-              vramSetBankA(VRAM_A_MAIN_BG);
-              int bg = bgInit(3, BgType_Bmp16, BgSize_B16_128x128, 0, 0);
-              bgSetScale(bg, 128, 128);
-              bgUpdate();
-              consoleDemoInit();
-              soundEnable();
-              if (!nitroFSInit(NULL)) {
-                  printf("Can't open video.\nStart from TWiLight.\n");
-                  while (1) swiWaitForVBlank();
+          static void animate(void){
+              static const u16 col[6]={0,31,31<<5,31<<10,1023,32767};
+              int page=0,count=1,c=0,lx=-1,ly=0;
+              memset(pages,255,PAGES*FB*2);
+              while(pmMainLoop()){
+                  int k=tick(); u16 *p=pages+page*FB;
+                  if(k&KEY_B) return;
+                  if(k&KEY_X) c=(c+1)%6;
+                  if((k&KEY_R) && page<PAGES-1){ page++; if(page==count){ memcpy(p+FB,p,FB*2); count++; } }
+                  if((k&KEY_L) && page) page--;
+                  if(k&(KEY_A|KEY_Y)) break;
+                  p=pages+page*FB;
+                  if(keysHeld()&KEY_TOUCH){
+                      touchPosition t; touchRead(&t);
+                      int x=t.px/2,y=t.py/2,sx=lx<0?x:lx,sy=lx<0?y:ly;
+                      int s=abs(x-sx)>abs(y-sy)?abs(x-sx):abs(y-sy);
+                      for(int i=0;i<=s;i++) p[(sy+(y-sy)*i/(s?s:1))*W+sx+(x-sx)*i/(s?s:1)]=col[c];
+                      lx=x; ly=y;
+                  } else lx=-1;
+                  show(p);
+                  if(k || !(k|keysHeld())) { consoleClear(); printf("DRAW HERE  page %d/%d\n\nL/R: page  X: color %d\nA: save + record voice\nY: save silent\nB: discard",page+1,count,c+1); }
               }
-              FILE *v = fopen("nitro:/video.raw", "rb");
-              FILE *a = fopen("nitro:/audio.raw", "rb");
-              if (!v || !a) {
-                  printf("Video missing\n");
-                  while (1) swiWaitForVBlank();
+              bool voice=keysDown()&KEY_A;
+              FILE *f=newVideo(); if(!f){ msg("Can't write to SD."); return; }
+              consoleClear(); printf(voice?"Talk now! B: stop":"Saving...");
+              if(voice) micStart();
+              u32 n=0;
+              while(pmMainLoop()){
+                  u16 *p=pages+(n/3%count)*FB;
+                  if(voice){
+                      if((tick()&KEY_B)||alen>=MAXA) break;
+                      while(n*(RATE/10)<(u32)alen){ fwrite(p,2,FB,f); n++; show(p); }
+                  } else { if(n>=(u32)count*3) break; fwrite(p,2,FB,f); n++; }
               }
-              fseek(v, 0, SEEK_END);
-              int frames = ftell(v) / (FB * 2);
-              fseek(a, 0, SEEK_END);
-              alen = ftell(a) & ~3;
-              rewind(a);
-              audio = malloc(alen + 4);
-              if (!audio) alen = 0;
-              else alen = fread(audio, 1, alen, a) & ~3;
-              if (audio) DC_FlushRange(audio, alen);
+              if(voice) micStop();
+              endVideo(f,n);
+          }
 
-              int total = frames * 100, pos = 0, shown = -1, tick = 0;
-              bool paused = false, showtime = true, loop = true, mute = false;
-              play_from(0);
-              cpuStartTiming(0);
-              while (1) {
-                  swiWaitForVBlank();
-                  u32 t = cpuGetTiming();
-                  cpuStartTiming(0);
-                  if (!paused) pos += t / (BUS_CLOCK / 1000);
-
-                  scanKeys();
-                  int down = keysDown(), seek = -1;
-                  bool toggle = down & KEY_A;
-                  if (down & KEY_LEFT) seek = pos - 5000;
-                  if (down & KEY_RIGHT) seek = pos + 5000;
-                  if (down & KEY_TOUCH) {
-                      touchPosition p;
-                      touchRead(&p);
-                      if (p.py < 32) {
-                          if (p.px < 64) toggle = true;
-                          else if (p.px < 128) showtime = !showtime;
-                          else if (p.px < 192) loop = !loop;
-                          else { mute = !mute; if (snd >= 0) soundSetVolume(snd, mute ? 0 : 127); }
-                      } else if (p.py > 150) {
-                          seek = (long long)total * p.px / 256;
-                      }
+          static void play(const char *name){
+              char path[80]; sprintf(path,"/dsitube/%s",name);
+              FILE *v=fopen(path,"rb"); u32 h[3];
+              if(!v||fread(h,4,3,v)!=3||h[0]!=0x31565444||!h[1]||h[2]>MAXA){ if(v) fclose(v); msg("Bad video file."); return; }
+              fseek(v,12+h[1]*FB*2,SEEK_SET);
+              int len=fread(audio,1,h[2],v)&~3; DC_FlushRange(audio,len);
+              int total=h[1]*100,pos=0,shown=-1,snd=-1,t=0,seek=0;
+              bool paused=false,time=true,loop=true,mute=false,hide=false;
+              cpuStartTiming(0); u32 last=0;
+              while(pmMainLoop()){
+                  int k=tick(); u32 now=cpuGetTiming();
+                  if(!paused) pos+=(now-last)/(BUS_CLOCK/1000);
+                  last=now;
+                  if(k&KEY_B) break;
+                  if(k&KEY_A) k|=KEY_START;
+                  if(k&KEY_LEFT) seek=pos>5000?pos-5000:0;
+                  if(k&KEY_RIGHT) seek=pos+5000;
+                  if(k&KEY_TOUCH){
+                      touchPosition p; touchRead(&p);
+                      if(hide) hide=false;
+                      else if(p.py<32){
+                          int b=p.px/43;
+                          if(b==0) k|=KEY_START; else if(b==1) time=!time; else if(b==2) loop=!loop;
+                          else if(b==3){ mute=!mute; if(snd>=0) soundSetVolume(snd,mute?0:127); }
+                          else if(b==4) hide=true; else break;
+                      } else if(p.py>150) seek=(long long)total*p.px/256;
                   }
-                  if (toggle) {
-                      paused = !paused;
-                      if (snd >= 0) { if (paused) soundPause(snd); else soundResume(snd); }
+                  if(k&KEY_START){ paused=!paused; seek=pos; }
+                  if(pos>=total){ if(loop) seek=0; else { pos=total; if(!paused){ paused=true; seek=total; } } }
+                  if(seek>=0){
+                      pos=seek>total?total:seek; seek=-1;
+                      if(snd>=0) soundKill(snd);
+                      snd=-1;
+                      int off=(int)((long long)pos*RATE/1000)&~3;
+                      if(!paused && off<len) snd=soundPlaySample(audio+off,SoundFormat_8Bit,len-off,RATE,mute?0:127,64,false,0);
                   }
-                  if (pos >= total && !paused) {
-                      if (loop) seek = 0;
-                      else { paused = true; pos = total; }
-                  }
-                  if (seek >= 0 || (down & KEY_LEFT)) {
-                      pos = seek < 0 ? 0 : seek > total ? total : seek;
-                      play_from(pos);
-                      if (snd >= 0 && mute) soundSetVolume(snd, 0);
-                      if (snd >= 0 && paused) soundPause(snd);
-                  }
-
-                  int f = pos / 100;
-                  if (f >= frames) f = frames - 1;
-                  if (f >= 0 && f != shown) {
-                      shown = f;
-                      fseek(v, f * FB * 2, SEEK_SET);
-                      fread(frame, 2, FB, v);
-                      u16 *dst = bgGetGfxPtr(bg);
-                      for (int i = 0; i < FB; i++) dst[i] = frame[i] | BIT(15);
-                  }
-
-                  if (++tick % 6) continue;
+                  int f=pos/100; if(f>=(int)h[1]) f=h[1]-1;
+                  if(f!=shown){ shown=f; fseek(v,12+f*FB*2,SEEK_SET); fread(frame,2,FB,v); show(frame); }
+                  if(++t%6) continue;
                   consoleClear();
-                  printf("\n %-7s %-7s %-7s %s\n\n",
-                         paused ? "[PLAY]" : "[PAUSE]",
-                         showtime ? "[TIME]" : "[time-]",
-                         loop ? "[LOOP]" : "[loop-]",
-                         mute ? "[MUTE!]" : "[MUTE]");
-                  printf("\n\n  MyTube\n");
-                  if (showtime) {
-                      printf("\x1b[19;1H%d:%02d / %d:%02d",
-                             pos / 60000, pos / 1000 % 60,
-                             total / 60000, total / 1000 % 60);
-                      printf("\x1b[21;0H");
-                      int n = total ? (long long)pos * 31 / total : 0;
-                      for (int i = 0; i < 31; i++) putchar(i < n ? '=' : i == n ? 'O' : '-');
+                  if(hide) continue;
+                  printf("\n%s TIME%c LOOP%c MUTE%c HIDE BACK\n\n\n %s",paused?"PLAY ":"PAUSE",time?'*':' ',loop?'*':' ',mute?'*':' ',name);
+                  if(time){
+                      printf("\x1b[20;1H%d:%02d / %d:%02d\x1b[22;1H",pos/60000,pos/1000%60,total/60000,total/1000%60);
+                      for(int i=0,n=(long long)pos*30/total;i<30;i++) putchar(i<n?'=':i==n?'O':'-');
                   }
               }
+              cpuEndTiming();
+              if(snd>=0) soundKill(snd);
+              fclose(v);
+          }
+
+          int main(void){
+              videoSetMode(MODE_5_2D); vramSetBankA(VRAM_A_MAIN_BG);
+              int bg=bgInit(3,BgType_Bmp16,BgSize_B16_128x128,0,0);
+              bgSetScale(bg,128,128); bgUpdate(); gfx=bgGetGfxPtr(bg);
+              consoleDemoInit(); soundEnable();
+              audio=memalign(32,MAXA); pages=malloc(PAGES*FB*2);
+              if(!fatInitDefault()){ printf("No SD card access."); while(1) swiWaitForVBlank(); }
+              if(!audio||!pages){ printf("Out of memory."); while(1) swiWaitForVBlank(); }
+              mkdir("/dsitube",0777);
+              int sel=0;
+              while(pmMainLoop()){
+                  int n=0; DIR *d=opendir("/dsitube"); struct dirent *e;
+                  while(d && n<MAXF && (e=readdir(d))){ int l=strlen(e->d_name); if(l>4&&l<64&&!strcasecmp(e->d_name+l-4,".dtv")) strcpy(names[n++],e->d_name); }
+                  if(d) closedir(d);
+                  if(sel>=n) sel=0;
+                  dmaFillHalfWords(BIT(15),gfx,FB*2);
+                  int k=0;
+                  while(pmMainLoop()){
+                      consoleClear();
+                      printf("DSiTube\nA:watch X:animate Y:camera\n\n");
+                      for(int i=sel/18*18;i<n&&i<sel/18*18+18;i++) printf("%c %.28s\n",i==sel?'>':' ',names[i]);
+                      if(!n) printf("No videos yet.");
+                      while(pmMainLoop() && !(k=tick()));
+                      if(n&&(k&KEY_DOWN)) sel=(sel+1)%n;
+                      if(n&&(k&KEY_UP)) sel=(sel+n-1)%n;
+                      if(k&(KEY_A|KEY_X|KEY_Y)) break;
+                  }
+                  if(k&KEY_X) animate(); else if(k&KEY_Y) camera(); else if(n) play(names[sel]);
+              }
+              return 0;
           }
           EOF
       - name: Build
         run: |
-          cat > build.sh <<'EOF'
-          set -e
-          MF=$(find /opt -path '*default_makefiles/rom_arm9/Makefile' | head -n 1)
-          cp "$MF" Makefile
-          make NAME=mytube GAME_TITLE=MyTube GAME_SUBTITLE='Your own videos' \
-            GAME_AUTHOR=rob921533 NITROFSDIR=nitrofiles
-          EOF
-          docker run --rm -v "$PWD":/work -w /work skylyrac/blocksds:slim-latest bash build.sh
+          docker run --rm -v "$PWD":/work -w /work skylyrac/blocksds:slim-latest bash -c 'cp "$(find /opt -path "*default_makefiles/rom_arm9/Makefile" | head -n 1)" Makefile && make NAME=dsitube GAME_TITLE=DSiTube'
       - uses: actions/upload-artifact@v4
-        with:
-          name: mytube
-          path: mytube.nds
-          if-no-files-found: error
+        with: {name: dsitube, path: dsitube.nds, if-no-files-found: error}
+      - name: Convert video from link
+        if: inputs.link != ''
+        env:
+          LINK: ${{ inputs.link }}
+          NAME: ${{ inputs.name }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          curl -fL --max-filesize 200M -o in.mp4 "$LINK"
+          ffmpeg -loglevel error -i in.mp4 -t 60 -an -vf "fps=10,scale=128:96:force_original_aspect_ratio=decrease,pad=128:96:(ow-iw)/2:(oh-ih)/2" -pix_fmt bgr555le -f rawvideo v.raw
+          ffmpeg -loglevel error -i in.mp4 -t 60 -vn -ac 1 -ar 11025 -f s8 a.raw || head -c 4 /dev/zero > a.raw
+          mkdir out
+          python3 -c 'import os,re,struct;v=open("v.raw","rb").read();a=open("a.raw","rb").read()[:661500];n=re.sub(r"[^\w-]","_",os.environ["NAME"])[:40] or "video";open("out/"+n+".dtv","wb").write(struct.pack("<4sII",b"DTV1",len(v)//24576,len(a))+v+a)'
+      - if: inputs.link != ''
+        uses: actions/upload-artifact@v4
+        with: {name: video, path: out/*.dtv}
