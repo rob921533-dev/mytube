@@ -36,7 +36,7 @@ jobs:
 
           static void show(const u16 *f){ for(int i=0;i<FB;i++) gfx[i]=f[i]|BIT(15); }
           static int tick(void){ swiWaitForVBlank(); scanKeys(); return keysDown(); }
-          static void msg(const char *s){ consoleClear(); printf("%s\n\nPress A",s); while(pmMainLoop() && !(tick()&KEY_A)); }
+          static void msg(const char *s){ consoleClear(); printf("%s\n\nPress A",s); while(1 && !(tick()&KEY_A)); }
 
           static void onMic(void *d,int len){
               DC_InvalidateRange(d,len);
@@ -66,7 +66,7 @@ jobs:
               CameraDevice dev=CAMERA_OUTER; cameraSelect(dev);
               FILE *f=NULL; u32 n=0;
               consoleClear(); printf("CAMERA\n\nA: start / stop (with voice)\nSELECT: flip camera\nB: back");
-              while(pmMainLoop()){
+              while(1){
                   int k=tick();
                   if(!cameraTransferActive()){
                       DC_InvalidateRange(cam,sizeof(cam));
@@ -88,7 +88,7 @@ jobs:
               static const u16 col[6]={0,31,31<<5,31<<10,1023,32767};
               int page=0,count=1,c=0,lx=-1,ly=0;
               memset(pages,255,PAGES*FB*2);
-              while(pmMainLoop()){
+              while(1){
                   int k=tick(); u16 *p=pages+page*FB;
                   if(k&KEY_B) return;
                   if(k&KEY_X) c=(c+1)%6;
@@ -111,7 +111,7 @@ jobs:
               consoleClear(); printf(voice?"Talk now! B: stop":"Saving...");
               if(voice) micStart();
               u32 n=0;
-              while(pmMainLoop()){
+              while(1){
                   u16 *p=pages+(n/3%count)*FB;
                   if(voice){
                       if((tick()&KEY_B)||alen>=MAXA) break;
@@ -131,7 +131,7 @@ jobs:
               int total=h[1]*100,pos=0,shown=-1,snd=-1,t=0,seek=0;
               bool paused=false,time=true,loop=true,mute=false,hide=false;
               cpuStartTiming(0); u32 last=0;
-              while(pmMainLoop()){
+              while(1){
                   int k=tick(); u32 now=cpuGetTiming();
                   if(!paused) pos+=(now-last)/(BUS_CLOCK/1000);
                   last=now;
@@ -184,19 +184,19 @@ jobs:
               if(!audio||!pages){ printf("Out of memory."); while(1) swiWaitForVBlank(); }
               mkdir("/dsitube",0777);
               int sel=0;
-              while(pmMainLoop()){
+              while(1){
                   int n=0; DIR *d=opendir("/dsitube"); struct dirent *e;
                   while(d && n<MAXF && (e=readdir(d))){ int l=strlen(e->d_name); if(l>4&&l<64&&!strcasecmp(e->d_name+l-4,".dtv")) strcpy(names[n++],e->d_name); }
                   if(d) closedir(d);
                   if(sel>=n) sel=0;
                   dmaFillHalfWords(BIT(15),gfx,FB*2);
                   int k=0;
-                  while(pmMainLoop()){
+                  while(1){
                       consoleClear();
                       printf("DSiTube\nA:watch X:animate Y:camera\n\n");
                       for(int i=sel/18*18;i<n&&i<sel/18*18+18;i++) printf("%c %.28s\n",i==sel?'>':' ',names[i]);
                       if(!n) printf("No videos yet.");
-                      while(pmMainLoop() && !(k=tick()));
+                      while(1 && !(k=tick()));
                       if(n&&(k&KEY_DOWN)) sel=(sel+1)%n;
                       if(n&&(k&KEY_UP)) sel=(sel+n-1)%n;
                       if(k&(KEY_A|KEY_X|KEY_Y)) break;
