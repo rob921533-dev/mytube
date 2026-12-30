@@ -1,130 +1,166 @@
 name: Build MyTube
-on: [push, workflow_dispatch]
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      link:
+        description: "Direct video link (.mp4). Empty = demo clip"
+        required: false
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - name: Convert the video
+        env:
+          LINK: ${{ github.event.inputs.link }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          mkdir -p nitrofiles source
+          if [ -n "$LINK" ]; then
+            curl -fL --max-filesize 200M -o in.mp4 "$LINK"
+          else
+            ffmpeg -loglevel error -f lavfi -i testsrc=size=256x192:rate=10 \
+              -f lavfi -i sine=frequency=440 -t 10 -pix_fmt yuv420p in.mp4
+          fi
+          ffmpeg -loglevel error -i in.mp4 -t 60 -an \
+            -vf "fps=10,scale=128:96:force_original_aspect_ratio=decrease,pad=128:96:(ow-iw)/2:(oh-ih)/2" \
+            -pix_fmt bgr555le -f rawvideo nitrofiles/video.raw
+          ffmpeg -loglevel error -i in.mp4 -t 60 -vn -ac 1 -ar 11025 \
+            -f s8 nitrofiles/audio.raw || head -c 4 /dev/zero > nitrofiles/audio.raw
+          ls -l nitrofiles
       - name: Write the app
         run: |
-          mkdir -p source
           cat > source/main.c <<'EOF'
           #include <nds.h>
-          #include <dswifi9.h>
-          #include <netdb.h>
-          #include <netinet/in.h>
-          #include <sys/socket.h>
-          #include <sys/types.h>
+          #include <filesystem.h>
           #include <stdio.h>
-          #include <string.h>
-          #include <unistd.h>
-          #define HOST "dsitube.rob921533.workers.dev"
-          static char buf[4096];
+          #include <stdlib.h>
+          #define FB (128 * 96)
+          #define RATE 11025
+          static u16 frame[FB];
+          static s8 *audio;
+          static int alen, snd = -1;
 
-          static void load(void) {
-              consoleClear();
-              printf("MyTube\n\nLoading...\n");
-              struct addrinfo hints, *res;
-              memset(&hints, 0, sizeof(hints));
-              hints.ai_family = AF_INET;
-              hints.ai_socktype = SOCK_STREAM;
-              if (getaddrinfo(HOST, "80", &hints, &res) != 0) {
-                  printf("Can't find server\n");
-                  return;
-              }
-              int s = socket(res->ai_family, res->ai_socktype, 0);
-              if (s < 0 || connect(s, res->ai_addr, res->ai_addrlen) != 0) {
-                  printf("Can't connect\n");
-                  if (s >= 0) closesocket(s);
-                  freeaddrinfo(res);
-                  return;
-              }
-              freeaddrinfo(res);
-              const char *req = "GET /videos HTTP/1.0\r\nHost: " HOST "\r\n\r\n";
-              send(s, req, strlen(req), 0);
-              int len = 0, n;
-              while (len < (int)sizeof(buf) - 1 &&
-                     (n = recv(s, buf + len, sizeof(buf) - 1 - len, 0)) > 0)
-                  len += n;
-              buf[len] = 0;
-              closesocket(s);
-              char *body = strstr(buf, "\r\n\r\n");
-              consoleClear();
-              printf("MyTube videos\n\n");
-              if (!body) printf("No answer\n");
-              else if (!strstr(buf, " 200"))
-                  printf("Server said:\n%.200s\n", buf);
-              else printf("%.600s\n", body + 4);
-              printf("\nA = refresh\n");
+          static void play_from(int ms) {
+              if (snd >= 0) soundKill(snd);
+              snd = -1;
+              int off = (int)((long long)ms * RATE / 1000) & ~3;
+              if (off < alen - 4)
+                  snd = soundPlaySample(audio + off, SoundFormat_8Bit,
+                                        alen - off, RATE, 127, 64, false, 0);
           }
 
           int main(void) {
+              videoSetMode(MODE_5_2D);
+              vramSetBankA(VRAM_A_MAIN_BG);
+              int bg = bgInit(3, BgType_Bmp16, BgSize_B16_128x128, 0, 0);
+              bgSetScale(bg, 128, 128);
+              bgUpdate();
               consoleDemoInit();
-              printf("Connecting to Wi-Fi...\n");
-              if (!Wifi_InitDefault(WFC_CONNECT | WIFI_ATTEMPT_DSI_MODE))
-                  printf("Wi-Fi failed.\nCheck System Settings.\n");
-              else
-                  load();
+              soundEnable();
+              if (!nitroFSInit(NULL)) {
+                  printf("Can't open video.\nStart from TWiLight.\n");
+                  while (1) swiWaitForVBlank();
+              }
+              FILE *v = fopen("nitro:/video.raw", "rb");
+              FILE *a = fopen("nitro:/audio.raw", "rb");
+              if (!v || !a) {
+                  printf("Video missing\n");
+                  while (1) swiWaitForVBlank();
+              }
+              fseek(v, 0, SEEK_END);
+              int frames = ftell(v) / (FB * 2);
+              fseek(a, 0, SEEK_END);
+              alen = ftell(a) & ~3;
+              rewind(a);
+              audio = malloc(alen + 4);
+              if (!audio) alen = 0;
+              else alen = fread(audio, 1, alen, a) & ~3;
+              if (audio) DC_FlushRange(audio, alen);
+
+              int total = frames * 100, pos = 0, shown = -1, tick = 0;
+              bool paused = false, showtime = true, loop = true, mute = false;
+              play_from(0);
+              cpuStartTiming(0);
               while (1) {
                   swiWaitForVBlank();
+                  u32 t = cpuGetTiming();
+                  cpuStartTiming(0);
+                  if (!paused) pos += t / (BUS_CLOCK / 1000);
+
                   scanKeys();
-                  if (keysDown() & KEY_A) load();
+                  int down = keysDown(), seek = -1;
+                  bool toggle = down & KEY_A;
+                  if (down & KEY_LEFT) seek = pos - 5000;
+                  if (down & KEY_RIGHT) seek = pos + 5000;
+                  if (down & KEY_TOUCH) {
+                      touchPosition p;
+                      touchRead(&p);
+                      if (p.py < 32) {
+                          if (p.px < 64) toggle = true;
+                          else if (p.px < 128) showtime = !showtime;
+                          else if (p.px < 192) loop = !loop;
+                          else { mute = !mute; if (snd >= 0) soundSetVolume(snd, mute ? 0 : 127); }
+                      } else if (p.py > 150) {
+                          seek = (long long)total * p.px / 256;
+                      }
+                  }
+                  if (toggle) {
+                      paused = !paused;
+                      if (snd >= 0) { if (paused) soundPause(snd); else soundResume(snd); }
+                  }
+                  if (pos >= total && !paused) {
+                      if (loop) seek = 0;
+                      else { paused = true; pos = total; }
+                  }
+                  if (seek >= 0 || (down & KEY_LEFT)) {
+                      pos = seek < 0 ? 0 : seek > total ? total : seek;
+                      play_from(pos);
+                      if (snd >= 0 && mute) soundSetVolume(snd, 0);
+                      if (snd >= 0 && paused) soundPause(snd);
+                  }
+
+                  int f = pos / 100;
+                  if (f >= frames) f = frames - 1;
+                  if (f >= 0 && f != shown) {
+                      shown = f;
+                      fseek(v, f * FB * 2, SEEK_SET);
+                      fread(frame, 2, FB, v);
+                      u16 *dst = bgGetGfxPtr(bg);
+                      for (int i = 0; i < FB; i++) dst[i] = frame[i] | BIT(15);
+                  }
+
+                  if (++tick % 6) continue;
+                  consoleClear();
+                  printf("\n %-7s %-7s %-7s %s\n\n",
+                         paused ? "[PLAY]" : "[PAUSE]",
+                         showtime ? "[TIME]" : "[time-]",
+                         loop ? "[LOOP]" : "[loop-]",
+                         mute ? "[MUTE!]" : "[MUTE]");
+                  printf("\n\n  MyTube\n");
+                  if (showtime) {
+                      printf("\x1b[19;1H%d:%02d / %d:%02d",
+                             pos / 60000, pos / 1000 % 60,
+                             total / 60000, total / 1000 % 60);
+                      printf("\x1b[21;0H");
+                      int n = total ? (long long)pos * 31 / total : 0;
+                      for (int i = 0; i < 31; i++) putchar(i < n ? '=' : i == n ? 'O' : '-');
+                  }
               }
           }
           EOF
-      - name: Make the icon
-        run: |
-          pip install pillow
-          cat > icon.py <<'EOF'
-          from PIL import Image, ImageDraw
-          pal = [255,0,255, 20,20,45, 130,80,255,
-                 255,255,255, 255,200,40, 90,90,110]
-          frames = []
-          for f in range(4):
-              im = Image.new("P", (32, 32), 0)
-              im.putpalette(pal)
-              d = ImageDraw.Draw(im)
-              d.rounded_rectangle((1, 3, 30, 28), 6, fill=1, outline=2, width=2)
-              d.polygon([(12, 8), (12, 20), (22, 14)], fill=3)
-              for i in range(4):
-                  x = 7 + i * 5
-                  d.rectangle((x, 23, x + 2, 25), fill=4 if i == f else 5)
-              frames.append(im)
-          frames[0].save("icon.gif", save_all=True, append_images=frames[1:],
-                         duration=150, loop=0, transparency=0,
-                         disposal=2, optimize=False)
-          EOF
-          python3 icon.py
       - name: Build
         run: |
           cat > build.sh <<'EOF'
           set -e
           MF=$(find /opt -path '*default_makefiles/rom_arm9/Makefile' | head -n 1)
           cp "$MF" Makefile
-          make NAME=mytube GAME_TITLE=MyTube \
-            GAME_SUBTITLE='Your own videos' GAME_AUTHOR=rob921533 \
-            GAME_ICON=icon.gif \
-            ARM7ELF='$(BLOCKSDS)/sys/arm7/main_core/arm7_dswifi.elf' \
-            LIBS='-ldswifi9 -lnds9 -lc' \
-            LIBDIRS='$(BLOCKSDS)/libs/dswifi $(BLOCKSDS)/libs/libnds'
-          mkdir -p hello/source
-          cp Makefile hello/
-          cat > hello/source/main.c <<'C'
-          #include <nds.h>
-          #include <stdio.h>
-          int main(void) {
-              consoleDemoInit();
-              printf("Hello!\nDSi mode: %s\n", isDSiMode() ? "yes" : "no");
-              while (1) swiWaitForVBlank();
-          }
-          C
-          cd hello
-          make NAME=hello GAME_TITLE=Hello
+          make NAME=mytube GAME_TITLE=MyTube GAME_SUBTITLE='Your own videos' \
+            GAME_AUTHOR=rob921533 NITROFSDIR=nitrofiles
           EOF
           docker run --rm -v "$PWD":/work -w /work skylyrac/blocksds:slim-latest bash build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: mytube
+          path: mytube.nds
           if-no-files-found: error
-          path: |
-            mytube.nds
-            hello/hello.nds
