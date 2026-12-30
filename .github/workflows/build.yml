@@ -1,34 +1,86 @@
 name: Build MyTube
-      - name: Build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the app
         run: |
-          cat > build.sh <<'EOF'
-          set -e
-          MF=$(find /opt -path '*default_makefiles/rom_arm9/Makefile' | head -n 1)
-          cp "$MF" Makefile
-          make NAME=mytube GAME_TITLE=MyTube \
-            GAME_SUBTITLE='Your own videos' GAME_AUTHOR=rob921533 \
-            GAME_ICON=icon.gif \
-            ARM7ELF='$(BLOCKSDS)/sys/arm7/main_core/arm7_dswifi.elf' \
-            LIBS='-ldswifi9 -lnds9 -lc' \
-            LIBDIRS='$(BLOCKSDS)/libs/dswifi $(BLOCKSDS)/libs/libnds'
-          mkdir -p hello/source
-          cp Makefile hello/
-          cat > hello/source/main.c <<'C'
+          mkdir -p source
+          cat > source/main.c <<'EOF'
           #include <nds.h>
+          #include <dswifi9.h>
+          #include <netdb.h>
+          #include <netinet/in.h>
+          #include <sys/socket.h>
+          #include <sys/types.h>
           #include <stdio.h>
+          #include <string.h>
+          #include <unistd.h>
+          #define HOST "dsitube.rob921533.workers.dev"
+          static char buf[4096];
+
+          static void load(void) {
+              consoleClear();
+              printf("MyTube\n\nLoading...\n");
+              struct addrinfo hints, *res;
+              memset(&hints, 0, sizeof(hints));
+              hints.ai_family = AF_INET;
+              hints.ai_socktype = SOCK_STREAM;
+              if (getaddrinfo(HOST, "80", &hints, &res) != 0) {
+                  printf("Can't find server\n");
+                  return;
+              }
+              int s = socket(res->ai_family, res->ai_socktype, 0);
+              if (s < 0 || connect(s, res->ai_addr, res->ai_addrlen) != 0) {
+                  printf("Can't connect\n");
+                  if (s >= 0) closesocket(s);
+                  freeaddrinfo(res);
+                  return;
+              }
+              freeaddrinfo(res);
+              const char *req = "GET /videos HTTP/1.0\r\nHost: " HOST "\r\n\r\n";
+              send(s, req, strlen(req), 0);
+              int len = 0, n;
+              while (len < (int)sizeof(buf) - 1 &&
+                     (n = recv(s, buf + len, sizeof(buf) - 1 - len, 0)) > 0)
+                  len += n;
+              buf[len] = 0;
+              closesocket(s);
+              char *body = strstr(buf, "\r\n\r\n");
+              consoleClear();
+              printf("MyTube videos\n\n");
+              if (!body) printf("No answer\n");
+              else if (!strstr(buf, " 200"))
+                  printf("Server said:\n%.200s\n", buf);
+              else printf("%.600s\n", body + 4);
+              printf("\nA = refresh\n");
+          }
+
           int main(void) {
               consoleDemoInit();
-              printf("Hello!\nDSi mode: %s\n", isDSiMode() ? "yes" : "no");
-              while (1) swiWaitForVBlank();
+              printf("Connecting to Wi-Fi...\n");
+              if (!Wifi_InitDefault(WFC_CONNECT | WIFI_ATTEMPT_DSI_MODE))
+                  printf("Wi-Fi failed.\nCheck System Settings.\n");
+              else
+                  load();
+              while (1) {
+                  swiWaitForVBlank();
+                  scanKeys();
+                  if (keysDown() & KEY_A) load();
+              }
           }
-          C
-          cd hello
-          make NAME=hello GAME_TITLE=Hello
           EOF
-          docker run --rm -v "$PWD":/work -w /work skylyrac/blocksds:slim-latest bash build.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: mytube
-          path: |
-            mytube.nds
-            hello/hello.nds
+      - name: Make the icon
+        run: |
+          pip install pillow
+          cat > icon.py <<'EOF'
+          from PIL import Image, ImageDraw
+          pal = [255,0,255, 20,20,45, 130,80,255,
+                 255,255,255, 255,200,40, 90,90,110]
+          frames = []
+          for f in range(4):
+              im = Image.new("P", (32, 32), 0)
+              im.putpalette(pal)
+              d = ImageDraw.Draw(im)
+              d.rounded_rectangle((1,
