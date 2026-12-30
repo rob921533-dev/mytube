@@ -83,4 +83,48 @@ jobs:
               im = Image.new("P", (32, 32), 0)
               im.putpalette(pal)
               d = ImageDraw.Draw(im)
-              d.rounded_rectangle((1,
+              d.rounded_rectangle((1, 3, 30, 28), 6, fill=1, outline=2, width=2)
+              d.polygon([(12, 8), (12, 20), (22, 14)], fill=3)
+              for i in range(4):
+                  x = 7 + i * 5
+                  d.rectangle((x, 23, x + 2, 25), fill=4 if i == f else 5)
+              frames.append(im)
+          frames[0].save("icon.gif", save_all=True, append_images=frames[1:],
+                         duration=150, loop=0, transparency=0,
+                         disposal=2, optimize=False)
+          EOF
+          python3 icon.py
+      - name: Build
+        run: |
+          cat > build.sh <<'EOF'
+          set -e
+          MF=$(find /opt -path '*default_makefiles/rom_arm9/Makefile' | head -n 1)
+          cp "$MF" Makefile
+          make NAME=mytube GAME_TITLE=MyTube \
+            GAME_SUBTITLE='Your own videos' GAME_AUTHOR=rob921533 \
+            GAME_ICON=icon.gif \
+            ARM7ELF='$(BLOCKSDS)/sys/arm7/main_core/arm7_dswifi.elf' \
+            LIBS='-ldswifi9 -lnds9 -lc' \
+            LIBDIRS='$(BLOCKSDS)/libs/dswifi $(BLOCKSDS)/libs/libnds'
+          mkdir -p hello/source
+          cp Makefile hello/
+          cat > hello/source/main.c <<'C'
+          #include <nds.h>
+          #include <stdio.h>
+          int main(void) {
+              consoleDemoInit();
+              printf("Hello!\nDSi mode: %s\n", isDSiMode() ? "yes" : "no");
+              while (1) swiWaitForVBlank();
+          }
+          C
+          cd hello
+          make NAME=hello GAME_TITLE=Hello
+          EOF
+          docker run --rm -v "$PWD":/work -w /work skylyrac/blocksds:slim-latest bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mytube
+          if-no-files-found: error
+          path: |
+            mytube.nds
+            hello/hello.nds
