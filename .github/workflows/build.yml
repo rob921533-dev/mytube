@@ -1,0 +1,89 @@
+name: Build MyTube
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the app
+        run: |
+          mkdir source
+          cat > source/main.c <<'EOF'
+          #include <nds.h>
+          #include <dswifi9.h>
+          #include <netdb.h>
+          #include <netinet/in.h>
+          #include <sys/socket.h>
+          #include <sys/types.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <unistd.h>
+          #define HOST "dsitube.rob921533.workers.dev"
+          static char buf[4096];
+
+          static void load(void) {
+              consoleClear();
+              printf("MyTube\n\nLoading...\n");
+              struct addrinfo hints, *res;
+              memset(&hints, 0, sizeof(hints));
+              hints.ai_family = AF_INET;
+              hints.ai_socktype = SOCK_STREAM;
+              if (getaddrinfo(HOST, "80", &hints, &res) != 0) {
+                  printf("Can't find server\n");
+                  return;
+              }
+              int s = socket(res->ai_family, res->ai_socktype, 0);
+              if (s < 0 || connect(s, res->ai_addr, res->ai_addrlen) != 0) {
+                  printf("Can't connect\n");
+                  if (s >= 0) closesocket(s);
+                  freeaddrinfo(res);
+                  return;
+              }
+              freeaddrinfo(res);
+              const char *req = "GET /videos HTTP/1.0\r\nHost: " HOST "\r\n\r\n";
+              send(s, req, strlen(req), 0);
+              int len = 0, n;
+              while (len < (int)sizeof(buf) - 1 &&
+                     (n = recv(s, buf + len, sizeof(buf) - 1 - len, 0)) > 0)
+                  len += n;
+              buf[len] = 0;
+              closesocket(s);
+              char *body = strstr(buf, "\r\n\r\n");
+              consoleClear();
+              printf("MyTube videos\n\n");
+              if (!body) printf("No answer\n");
+              else if (!strstr(buf, " 200"))
+                  printf("Server said:\n%.200s\n", buf);
+              else printf("%.600s\n", body + 4);
+              printf("\nA = refresh\n");
+          }
+
+          int main(void) {
+              consoleDemoInit();
+              printf("Connecting to Wi-Fi...\n");
+              if (!Wifi_InitDefault(WFC_CONNECT | WIFI_ATTEMPT_DSI_MODE))
+                  printf("Wi-Fi failed.\nCheck System Settings.\n");
+              else
+                  load();
+              while (1) {
+                  swiWaitForVBlank();
+                  scanKeys();
+                  if (keysDown() & KEY_A) load();
+              }
+          }
+          EOF
+      - name: Build
+        run: |
+          cat > build.sh <<'EOF'
+          set -e
+          MF=$(find /opt -path '*default_makefiles/rom_arm9/Makefile' | head -n 1)
+          cp "$MF" Makefile
+          make NAME=mytube GAME_TITLE=MyTube \
+            ARM7ELF='$(BLOCKSDS)/sys/arm7/main_core/arm7_dswifi.elf' \
+            LIBS='-ldswifi9 -lnds9 -lc' \
+            LIBDIRS='$(BLOCKSDS)/libs/dswifi $(BLOCKSDS)/libs/libnds'
+          EOF
+          docker run --rm -v "$PWD":/work -w /work skylyrac/blocksds:slim-latest bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mytube
+          path: mytube.nds
