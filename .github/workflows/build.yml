@@ -58,7 +58,7 @@ jobs:
           static void uiInit(void){
               consoleDemoInit(); videoSetModeSub(MODE_5_2D);
               int bg=bgInitSub(2,BgType_Bmp8,BgSize_B8_256x256,4,0);
-              bgSetPriority(bg,3); ub=bgGetGfxPtr(bg);
+              bgSetPriority(bg,3); videoBgEnableSub(0); ub=bgGetGfxPtr(bg);
               static const u16 pal[8]={RGB15(2,2,2),RGB15(28,0,0),RGB15(6,6,6),RGB15(11,11,11),RGB15(4,12,27),RGB15(2,19,7),RGB15(17,5,23),RGB15(14,14,14)};
               for(int i=0;i<8;i++) BG_PALETTE_SUB[i]=pal[i];
               clearUi();
@@ -94,16 +94,27 @@ jobs:
               alen=0; return f;
           }
           static void askName(void){
-              char nm[25]={0},to[80]; int l=0; struct stat st;
-              title("Name your video"); printf("\nDONE/enter = save\n\n> ");
-              dmaFillHalfWords(0,ub,256*192); keyboardDemoInit(); keyboardShow();
+              static const char *rows[4]={"1234567890","QWERTYUIOP","ASDFGHJKL-","ZXCVBNM _<"};
+              char nm[21]={0},to[80]; int l=0,draw=1; struct stat st;
               while(1){
-                  tick(); int c=keyboardUpdate();
-                  if(c=='\n'||(keysDown()&KEY_START)) break;
-                  if(c=='\b'&&l){ nm[--l]=0; printf("\b \b"); }
-                  else if((isalnum(c)||c==' '||c=='-')&&c>0&&l<20){ nm[l++]=c; putchar(c); }
+                  if(draw){
+                      draw=0; title("Name it"); printf("\n> %s",nm);
+                      for(int r=0;r<4;r++) for(int i=0;i<10;i++){
+                          box(i*24+9,64+r*24,22,22,CARD); cursor(i*3+2,9+r*3); putchar(rows[r][i]);
+                      }
+                      box(48,164,160,24,RED); cursor(13,22); printf("SAVE");
+                      cursor(2,6); printf("< deletes, _ is space");
+                  }
+                  if(!(tick()&KEY_TOUCH)) continue;
+                  touchPosition p; touchRead(&p);
+                  if(p.py>=164) break;
+                  if(p.py>=64&&p.py<160&&p.px>=8&&p.px<248){
+                      char c=rows[(p.py-64)/24][(p.px-8)/24];
+                      if(c=='<'){ if(l) nm[--l]=0; }
+                      else if(l<20) nm[l++]=c=='_'?' ':c;
+                      draw=1;
+                  }
               }
-              keyboardHide(); uiInit();
               if(!l) return;
               sprintf(to,"/dsitube/%s.dtv",nm);
               if(!stat(to,&st)||rename(last,to)) msg("Name taken, kept old name.");
@@ -400,7 +411,7 @@ jobs:
           set -e
           cp "$(find /opt -path "*default_makefiles/rom_arm9/Makefile" | head -n 1)" Makefile
           if [ "$1" = wifi ]; then
-            make NAME=dsitube-wifi GAME_TITLE=DSiTube ARM7ELF="$BLOCKSDS/sys/arm7/main_core/arm7_dswifi_maxmod.elf" LIBS="-ldswifi9 -lnds9 -lc" LIBDIRS="$BLOCKSDS/libs/dswifi $BLOCKSDS/libs/libnds"
+            make NAME=dsitube-wifi GAME_TITLE=DSiTube ARM7ELF="$BLOCKSDS/sys/arm7/main_core/arm7_dswifi.elf" LIBS="-ldswifi9 -lnds9 -lc" LIBDIRS="$BLOCKSDS/libs/dswifi $BLOCKSDS/libs/libnds"
           else
             make NAME=dsitube GAME_TITLE=DSiTube
           fi
