@@ -211,7 +211,8 @@ jobs:
                   char head[1024]; int hl=0;
                   while(hl<1023 && recv(so,head+hl,1,0)==1){ hl++; if(hl>3&&!memcmp(head+hl-4,"\r\n\r\n",4)) break; }
                   head[hl]=0;
-                  char *cl=strcasestr(head,"content-length:"); long want=cl?atol(cl+15):-1,got=0;
+                  for(int i=0;i<hl;i++) head[i]=tolower((unsigned char)head[i]);
+                  char *cl=strstr(head,"content-length:"); long want=cl?atol(cl+15):-1,got=0;
                   ok=strstr(head," 200")!=NULL;
                   if(ok&&out){
                       while((n=recv(so,b,sizeof(b),0))>0){ if(fwrite(b,1,n,out)!=(size_t)n) break; got+=n; }
