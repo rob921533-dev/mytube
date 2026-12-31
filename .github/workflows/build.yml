@@ -356,7 +356,11 @@ jobs:
           EOF
       - name: Build
         run: |
-          docker run --rm -v "$PWD":/work -w /work skylyrac/blocksds:slim-latest bash -c 'cp "$(find /opt -path "*default_makefiles/rom_arm9/Makefile" | head -n 1)" Makefile && make NAME=dsitube GAME_TITLE=DSiTube ARM7ELF="$BLOCKSDS/sys/arm7/main_core/arm7_dswifi_maxmod.elf" LIBS="-ldswifi9 -lnds9" LIBDIRS="$BLOCKSDS/libs/dswifi $BLOCKSDS/libs/libnds"'
+          set -o pipefail
+          docker run --rm -v "$PWD":/work -w /work skylyrac/blocksds:dev-latest bash -c 'cp "$(find /opt -path "*default_makefiles/rom_arm9/Makefile" | head -n 1)" Makefile && make NAME=dsitube GAME_TITLE=DSiTube ARM7ELF="$BLOCKSDS/sys/arm7/main_core/arm7_dswifi_maxmod.elf" LIBS="-ldswifi9 -lnds9" LIBDIRS="$BLOCKSDS/libs/dswifi $BLOCKSDS/libs/libnds"' 2>&1 | tee make.log || {
+            grep -iE "error|undefined|no such|cannot find|\*\*\*" make.log | head -n 9 | sed "s/^/::error::/"
+            exit 1
+          }
       - uses: actions/upload-artifact@v4
         with: {name: dsitube, path: dsitube.nds, if-no-files-found: error}
       - name: Convert video from link
