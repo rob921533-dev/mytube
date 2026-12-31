@@ -49,8 +49,7 @@ jobs:
           static void box(int x,int y,int w,int h,int c){
               for(int j=0;j<h;j++){
                   int e=j<h-1-j?j:h-1-j, in=e==0?4:e<3?2:0;
-                  int len=(w-2*in)&~1;
-                  if(len>0) dmaFillHalfWords(c|c<<8,ub+(y+j)*128+(x+in)/2,len);
+                  dmaFillHalfWords(c|c<<8,ub+(y+j)*128+(x+in)/2,(w-2*in)&~1);
               }
           }
           static void cursor(int x,int y){ consoleSetCursor(NULL,x,y); }
@@ -65,44 +64,17 @@ jobs:
               clearUi();
           }
           static void title(const char *t){ clearUi(); box(0,0,256,24,RED); at(1,1,"> DSiTube"); at(31-strlen(t),1,t); consoleSetCursor(NULL,0,4); }
-          /* calm music: a slow 16 second loop of soft chords, made once at startup */
-          #define MRATE 11025
-          #define MLEN (MRATE*16)
-          static s8 *tune;
-          static int song=-1;
-          /* smooth sine-like wave, -16384..16384 */
-          static int wave(u32 ph){
-              int x=(ph>>16)&32767;
-              int y=(int)(((long long)x*(32768-x))>>14);
-              return (ph>>31)?-y:y;
-          }
-          static void note(int start,int len,int hz10,int vol,int attack){
-              u32 ph=0, step=(u32)(((unsigned long long)hz10<<32)/(MRATE*10));
-              for(int i=0;i<len;i++){
-                  int env=i<attack?i*256/attack:(len-i)*256/(len-attack);
-                  int at=(start+i)%MLEN;
-                  int v=tune[at]+((wave(ph)*env>>8)*vol>>14);
-                  tune[at]=v>127?127:v<-128?-128:v;
-                  ph+=step;
-              }
-          }
-          static void makeTune(void){
-              /* Cmaj7, Am7, Fmaj7, G6 (frequencies x10) */
-              static const int chord[4][4]={{1308,1648,1960,2469},{1100,1308,1648,1960},{873,1100,1308,1648},{980,1235,1470,1648}};
-              static const int lead[8]={6593,5873,5233,6593,5233,4400,4939,5873};
-              memset(tune,0,MLEN);
-              for(int c=0;c<4;c++){
-                  for(int n=0;n<4;n++) note(c*MRATE*4+n*MRATE/8,MRATE*9/2,chord[c][n],17,MRATE);
-                  for(int m=0;m<2;m++) note(c*MRATE*4+MRATE/2+m*MRATE*2,MRATE*2,lead[c*2+m],14,MRATE/20);
-              }
-              DC_FlushRange(tune,MLEN);
-          }
+          static int song=-1,bass=-1;
           static void music(bool on){
-              if(on && song<0 && tune) song=soundPlaySample(tune,SoundFormat_8Bit,MLEN,MRATE,70,64,true,0);
-              if(!on && song>=0){ soundKill(song); song=-1; }
+              if(on && song<0){ song=soundPlayPSG(DutyCycle_25,2093,38,80); bass=soundPlayPSG(DutyCycle_50,1048,26,48); }
+              if(!on && song>=0){ soundKill(song); soundKill(bass); song=bass=-1; }
           }
           static int tick(void){
+              static const u16 m[32]={523,659,784,659,880,784,659,587,523,659,784,1047,988,784,659,587,440,523,659,523,698,659,523,494,587,698,880,784,659,587,523,494};
+              static const u16 b[8]={131,131,110,110,87,87,98,98};
+              static int t;
               swiWaitForVBlank(); scanKeys();
+              if(song>=0 && !(++t%12)){ soundSetFreq(song,m[t/12%32]*8); soundSetFreq(bass,b[t/48%8]*8); }
               return keysDown();
           }
           static void msg(const char *s){ consoleClear(); printf("%s\n\nPress A",s); while(1 && !(tick()&KEY_A)); }
@@ -180,6 +152,13 @@ jobs:
               cameraStopTransfer(); cameraDeinit();
           }
 
+          static void mirror(const u16 *p,const u16 *col){
+              for(int y=0;y<128;y++) for(int x=0;x<W;x++){
+                  u16 v=p[y*3/4*W+x]&0x7FFF; int i=0;
+                  while(i<7&&col[i]!=v) i++;
+                  ub[y*W+x]=(64+i)*0x101;
+              }
+          }
           static void animate(void){
               static const u16 col[8]={0,31,31<<5,31<<10,1023,32767,31|31<<10,511};
               static const char *tn[6]={"BRUSH","ERASE","FILL","STAMP","SIZE","UNDO"};
@@ -234,13 +213,13 @@ jobs:
                       }
                       lx=x; ly=y;
                   } else lx=-1;
-                  show(p);
                   if(redraw || k&(KEY_L|KEY_R)){
-                      redraw=0; title("Paint");
-                      printf("Page %d/%d  size %d\n\nDraw here!\n\nL/R page  LEFT copy  RIGHT paste\nA save+voice  Y save  B exit",page+1,count,size);
+                      redraw=0; clearUi();
+                      cursor(0,16); printf("%d/%d L/R page A+voice Y save Bx",page+1,count);
                       for(int i=0;i<6;i++){ box(i*43+1,130,40,28,i==tool?RED:CARD); cursor(i*43/8+1,18); printf("%.4s",tn[i]); }
                       for(int i=0;i<8;i++){ BG_PALETTE_SUB[64+i]=col[i]; if(i==c) box(i*32,162,32,30,GREY); box(i*32+4,166,24,22,64+i); }
                   }
+                  show(p); mirror(p,col);
               }
               if(snd>=0) soundKill(snd);
               bool voice=keysDown()&KEY_A; music(false);
@@ -394,7 +373,6 @@ jobs:
               bgSetScale(bg,128,128); bgUpdate(); gfx=bgGetGfxPtr(bg);
               uiInit(); soundEnable();
               audio=memalign(32,MAXA); pages=malloc(PAGES*FB*2);
-              tune=memalign(32,MLEN); if(tune) makeTune();
               if(!fatInitDefault()){ printf("No SD card access."); while(1) swiWaitForVBlank(); }
               if(!audio||!pages){ printf("Out of memory."); while(1) swiWaitForVBlank(); }
               mkdir("/dsitube",0777);
@@ -452,6 +430,12 @@ jobs:
           sudo rm -rf build
           sed -i '1i #define WIFI' source/main.c
           docker run --rm -v "$PWD":/work -w /work skylyrac/blocksds:dev-latest bash b.sh wifi 2>&1 | tee make.log || { grep -iE "error|undefined" make.log | head -n 9 | sed "s/^/::error::/"; exit 1; }
+      - name: Build the official Wi-Fi example
+        continue-on-error: true
+        run: |
+          git clone --depth 1 https://github.com/blocksds/sdk sdk
+          docker run --rm -v "$PWD":/work -w /work/sdk/examples/dswifi/get_website skylyrac/blocksds:dev-latest make
+          cp sdk/examples/dswifi/get_website/*.nds dsitube-wifitest.nds
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: dsitube, path: "dsitube*.nds", if-no-files-found: error}
