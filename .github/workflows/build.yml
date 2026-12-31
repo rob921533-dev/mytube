@@ -15,6 +15,12 @@ jobs:
           cat > source/main.c <<'EOF'
           #include <nds.h>
           #include <fat.h>
+          #include <dswifi9.h>
+          #include <netdb.h>
+          #include <netinet/in.h>
+          #include <sys/socket.h>
+          #include <unistd.h>
+          #include <ctype.h>
           #include <stdio.h>
           #include <stdlib.h>
           #include <malloc.h>
@@ -35,28 +41,75 @@ jobs:
           static char names[MAXF][64];
 
           static void show(const u16 *f){ for(int i=0;i<FB;i++) gfx[i]=f[i]|BIT(15); }
-          static int tick(void){ swiWaitForVBlank(); scanKeys(); return keysDown(); }
+          static u16 *ub;
+          enum {RED=1,CARD,HI,BLUE,GREEN,PURPLE,GREY};
+          static void box(int x,int y,int w,int h,int c){
+              for(int j=0;j<h;j++){
+                  int e=j<h-1-j?j:h-1-j, in=e==0?4:e<3?2:0;
+                  dmaFillHalfWords(c|c<<8,ub+(y+j)*128+(x+in)/2,(w-2*in)&~1);
+              }
+          }
+          static void at(int col,int row,const char *t){ consoleSetCursor(NULL,col,row); printf("%s",t); }
+          static void clearUi(void){ dmaFillHalfWords(0,ub,256*192); consoleClear(); }
+          static void uiInit(void){
+              consoleDemoInit(); videoSetModeSub(MODE_5_2D);
+              int bg=bgInitSub(2,BgType_Bmp8,BgSize_B8_256x256,4,0);
+              bgSetPriority(bg,3); ub=bgGetGfxPtr(bg);
+              static const u16 pal[8]={RGB15(2,2,2),RGB15(28,0,0),RGB15(6,6,6),RGB15(11,11,11),RGB15(4,12,27),RGB15(2,19,7),RGB15(17,5,23),RGB15(14,14,14)};
+              for(int i=0;i<8;i++) BG_PALETTE_SUB[i]=pal[i];
+              clearUi();
+          }
+          static void title(const char *t){ clearUi(); box(0,0,256,24,RED); at(1,1,"> DSiTube"); at(31-strlen(t),1,t); consoleSetCursor(NULL,0,4); }
+          static int song=-1,bass=-1;
+          static void music(bool on){
+              if(on && song<0){ song=soundPlayPSG(DutyCycle_25,2093,38,80); bass=soundPlayPSG(DutyCycle_50,1048,26,48); }
+              if(!on && song>=0){ soundKill(song); soundKill(bass); song=bass=-1; }
+          }
+          static int tick(void){
+              static const u16 m[32]={523,659,784,659,880,784,659,587,523,659,784,1047,988,784,659,587,440,523,659,523,698,659,523,494,587,698,880,784,659,587,523,494};
+              static const u16 b[8]={131,131,110,110,87,87,98,98};
+              static int t;
+              swiWaitForVBlank(); scanKeys();
+              if(song>=0 && !(++t%12)){ soundSetFreq(song,m[t/12%32]*8); soundSetFreq(bass,b[t/48%8]*8); }
+              return keysDown();
+          }
           static void msg(const char *s){ consoleClear(); printf("%s\n\nPress A",s); while(1 && !(tick()&KEY_A)); }
 
           static void onMic(void *d,int len){
               DC_InvalidateRange(d,len);
               s16 *s=d;
-              for(int i=0;i<len/2 && alen<MAXA;i++) audio[alen++]=s[i]>>8;
+              for(int i=0;i<len/2 && alen<MAXA;i++) { static int lp,dc; lp+=(s[i]-lp)/2; dc+=(lp-dc)/128; int v=(lp-dc)>>8; audio[alen++]=v>127?127:v<-128?-128:v; }
           }
           /* new file: header is written last, once the sizes are known */
+          static char last[80];
           static FILE *newVideo(void){
-              char p[64]; struct stat st; int n=1;
+              char *p=last; struct stat st; int n=1;
               do sprintf(p,"/dsitube/my%03d.dtv",n++); while(!stat(p,&st));
               FILE *f=fopen(p,"wb");
               if(f){ u32 h[3]={0}; fwrite(h,4,3,f); }
               alen=0; return f;
+          }
+          static void askName(void){
+              char nm[25]={0},to[80]; int l=0; struct stat st;
+              title("Name your video"); printf("\nDONE/enter = save\n\n> ");
+              dmaFillHalfWords(0,ub,256*192); keyboardDemoInit(); keyboardShow();
+              while(1){
+                  tick(); int c=keyboardUpdate();
+                  if(c=='\n'||(keysDown()&KEY_START)) break;
+                  if(c=='\b'&&l){ nm[--l]=0; printf("\b \b"); }
+                  else if((isalnum(c)||c==' '||c=='-')&&c>0&&l<20){ nm[l++]=c; putchar(c); }
+              }
+              keyboardHide(); uiInit();
+              if(!l) return;
+              sprintf(to,"/dsitube/%s.dtv",nm);
+              if(!stat(to,&st)||rename(last,to)) msg("Name taken, kept old name.");
           }
           static void endVideo(FILE *f,u32 frames){
               u32 h[3]={0x31565444,frames,alen};
               int ok=fwrite(audio,1,alen,f)==(size_t)alen;
               rewind(f); fwrite(h,4,3,f);
               if(fclose(f)) ok=0;
-              msg(ok?"Saved to your library!":"Save failed. SD full?");
+              if(ok){ askName(); msg("Saved to your library!"); } else msg("Save failed. SD full?");
           }
           static void micStart(void){ soundMicPowerOn(); soundMicRecord(mic,sizeof(mic),MicFormat_12Bit,RATE,onMic); }
           static void micStop(void){ soundMicOff(); soundMicPowerOff(); }
@@ -68,16 +121,16 @@ jobs:
               consoleClear(); printf("CAMERA\n\nA: start / stop (with voice)\nSELECT: flip camera\nB: back");
               while(1){
                   int k=tick();
-                  if(!cameraTransferActive()){
+                  if(!ndmaBusy(1)){
                       DC_InvalidateRange(cam,sizeof(cam));
                       for(int y=0;y<96;y++) for(int x=0;x<W;x++) frame[y*W+x]=cam[y*512+x*2];
                       show(frame);
                       DC_FlushRange(cam,sizeof(cam));
                       cameraStartTransfer(cam,MCUREG_APT_SEQ_CMD_PREVIEW,1);
                   }
-                  if(k&KEY_SELECT){ cameraStopTransfer(); dev=dev==CAMERA_OUTER?CAMERA_INNER:CAMERA_OUTER; cameraSelect(dev); }
+                  if(k&KEY_SELECT){ while(ndmaBusy(1)); cameraStopTransfer(); dev=dev==CAMERA_OUTER?CAMERA_INNER:CAMERA_OUTER; cameraSelect(dev); }
                   if(!f && (k&KEY_A)){ f=newVideo(); n=0; if(f){ micStart(); printf("\n\nREC..."); } }
-                  else if(f && ((k&(KEY_A|KEY_B))||alen>=MAXA)){ micStop(); cameraStopTransfer(); endVideo(f,n); break; }
+                  else if(f && ((k&(KEY_A|KEY_B))||alen>=MAXA)){ micStop(); while(ndmaBusy(1)); cameraStopTransfer(); endVideo(f,n); break; }
                   else if(k&KEY_B) break;
                   if(f) while(n*(RATE/10)<(u32)alen){ fwrite(frame,2,FB,f); n++; }
               }
@@ -85,28 +138,43 @@ jobs:
           }
 
           static void animate(void){
-              static const u16 col[6]={0,31,31<<5,31<<10,1023,32767};
+              static const u16 col[8]={0,31,31<<5,31<<10,1023,32767,31|31<<10,511};
+              static u16 clip[FB]; bool stamp=false,copied=false; int size=1;
               int page=0,count=1,c=0,lx=-1,ly=0;
               memset(pages,255,PAGES*FB*2);
               while(1){
                   int k=tick(); u16 *p=pages+page*FB;
                   if(k&KEY_B) return;
-                  if(k&KEY_X) c=(c+1)%6;
+                  if(k&KEY_X) c=(c+1)%8;
+                  if(k&KEY_UP) size=size%6+1;
+                  if(k&KEY_DOWN) stamp=!stamp;
+                  if(k&KEY_LEFT){ memcpy(clip,pages+page*FB,FB*2); copied=true; }
+                  if((k&KEY_RIGHT)&&copied) memcpy(pages+page*FB,clip,FB*2);
+                  p=pages+page*FB;
                   if((k&KEY_R) && page<PAGES-1){ page++; if(page==count){ memcpy(p+FB,p,FB*2); count++; } }
                   if((k&KEY_L) && page) page--;
                   if(k&(KEY_A|KEY_Y)) break;
                   p=pages+page*FB;
-                  if(keysHeld()&KEY_TOUCH){
-                      touchPosition t; touchRead(&t);
-                      int x=t.px/2,y=t.py/2,sx=lx<0?x:lx,sy=lx<0?y:ly;
+                  touchPosition t={0};
+                  if(keysHeld()&KEY_TOUCH) touchRead(&t);
+                  if(t.py>=162){ if(k&KEY_TOUCH){ c=t.px/32; k|=KEY_TOUCH; } lx=-1; }
+                  else if(keysHeld()&KEY_TOUCH){
+                      int x=t.px/2,y=t.py<160?t.py*96/160:95,sx=lx<0?x:lx,sy=lx<0?y:ly;
                       int s=abs(x-sx)>abs(y-sy)?abs(x-sx):abs(y-sy);
-                      for(int i=0;i<=s;i++) p[(sy+(y-sy)*i/(s?s:1))*W+sx+(x-sx)*i/(s?s:1)]=col[c];
+                      int rad=stamp?size*3:size-1;
+                      if(!stamp || (k&KEY_TOUCH)) for(int i=0;i<=(stamp?0:s);i++){
+                          int cx=stamp?x:sx+(x-sx)*i/(s?s:1), cy=stamp?y:sy+(y-sy)*i/(s?s:1);
+                          for(int a=-rad;a<=rad;a++) for(int b=-rad;b<=rad;b++)
+                              if(a*a+b*b<=rad*rad && cx+b>=0 && cx+b<W && cy+a>=0 && cy+a<96) p[(cy+a)*W+cx+b]=col[c];
+                      }
                       lx=x; ly=y;
                   } else lx=-1;
                   show(p);
-                  if(k || !(k|keysHeld())) { consoleClear(); printf("DRAW HERE  page %d/%d\n\nL/R: page  X: color %d\nA: save + record voice\nY: save silent\nB: discard",page+1,count,c+1); }
+                      if(k || !(k|keysHeld())) {
+                      title("Paint"); printf("Page %d/%d   size %d   %s\n\nUP size  DOWN stamp  L/R page\nLEFT copy  RIGHT paste\nA save+voice  Y save  B exit",page+1,count,size,stamp?"STAMP":"BRUSH");
+                      for(int i=0;i<8;i++){ BG_PALETTE_SUB[64+i]=col[i]; if(i==c) box(i*32,162,32,30,GREY); box(i*32+4,166,24,22,64+i); } }
               }
-              bool voice=keysDown()&KEY_A;
+              bool voice=keysDown()&KEY_A; music(false);
               FILE *f=newVideo(); if(!f){ msg("Can't write to SD."); return; }
               consoleClear(); printf(voice?"Talk now! B: stop":"Saving...");
               if(voice) micStart();
@@ -122,6 +190,71 @@ jobs:
               endVideo(f,n);
           }
 
+          #define HOST "dsitube.rob921533.workers.dev"
+          static int http(const char *method,const char *path,FILE *body,long len,FILE *out){
+              static bool on; static char b[2048];
+              title("Online"); printf("\nConnecting...\n");
+              if(!on) on=Wifi_InitDefault(WFC_CONNECT);
+              if(!on) return 0;
+              struct hostent *h=gethostbyname(HOST); if(!h) return 0;
+              int so=socket(AF_INET,SOCK_STREAM,0);
+              struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_port=htons(80);
+              a.sin_addr.s_addr=*(unsigned long*)h->h_addr_list[0];
+              int ok=0;
+              if(!connect(so,(struct sockaddr*)&a,sizeof(a))){
+                  int n=sprintf(b,"%s %s HTTP/1.0\r\nHost: " HOST "\r\nContent-Length: %ld\r\nConnection: close\r\n\r\n",method,path,len);
+                  printf("Transferring, please wait...\n");
+                  while(n>0){
+                      for(int i=0,w;i<n;i+=w) if((w=send(so,b+i,n-i,0))<=0) goto done;
+                      n=body?fread(b,1,sizeof(b),body):0;
+                  }
+                  char head[1024]; int hl=0;
+                  while(hl<1023 && recv(so,head+hl,1,0)==1){ hl++; if(hl>3&&!memcmp(head+hl-4,"\r\n\r\n",4)) break; }
+                  head[hl]=0;
+                  char *cl=strcasestr(head,"content-length:"); long want=cl?atol(cl+15):-1,got=0;
+                  ok=strstr(head," 200")!=NULL;
+                  if(ok&&out){
+                      while((n=recv(so,b,sizeof(b),0))>0){ if(fwrite(b,1,n,out)!=(size_t)n) break; got+=n; }
+                      if(want>=0&&got!=want) ok=0;
+                  }
+              }
+          done:
+              closesocket(so);
+              return ok;
+          }
+          static void urlName(char *to,const char *name){
+              sprintf(to,"/v/%s",name);
+              for(;*to;to++) if(*to==' ') *to='_';
+          }
+          static void upload(const char *name){
+              char p[80],u[80]; sprintf(p,"/dsitube/%s",name); urlName(u,name);
+              FILE *f=fopen(p,"rb"); if(!f) return;
+              fseek(f,0,SEEK_END); long len=ftell(f); rewind(f);
+              int ok=http("PUT",u,f,len,NULL); fclose(f);
+              msg(ok?"Shared with everyone!":"Upload failed.\nCheck Wi-Fi or rename it.");
+          }
+          static void online(void){
+              static char list[18][40]; int n=0,sel=0,k;
+              FILE *f=fopen("/dsitube/list.txt","w+b"); if(!f) return;
+              int ok=http("GET","/",NULL,0,f); rewind(f);
+              while(n<18 && fgets(list[n],40,f)){ list[n][strcspn(list[n],"\n")]=0; n++; }
+              fclose(f); remove("/dsitube/list.txt");
+              if(!ok||!n){ msg(ok?"Nothing shared yet.":"Can't reach the server."); return; }
+              do{
+                  title("Everyone's videos"); printf("A download   B back\n\n");
+                  for(int i=0;i<n;i++) printf("%c %.28s\n",i==sel?'>':' ',list[i]);
+                  while(!(k=tick()));
+                  if(k&KEY_DOWN) sel=(sel+1)%n;
+                  if(k&KEY_UP) sel=(sel+n-1)%n;
+              }while(!(k&(KEY_A|KEY_B)));
+              if(k&KEY_B) return;
+              char p[80],u[80]; sprintf(p,"/dsitube/%s",list[sel]); urlName(u,list[sel]);
+              struct stat st; if(!stat(p,&st)){ msg("You already have it."); return; }
+              f=fopen(p,"wb"); if(!f) return;
+              ok=http("GET",u,NULL,0,f); if(fclose(f)) ok=0;
+              if(!ok) remove(p);
+              msg(ok?"Downloaded!":"Download failed.");
+          }
           static void play(const char *name){
               char path[80]; sprintf(path,"/dsitube/%s",name);
               FILE *v=fopen(path,"rb"); u32 h[3];
@@ -130,6 +263,7 @@ jobs:
               int len=fread(audio,1,h[2],v)&~3; DC_FlushRange(audio,len);
               int total=h[1]*100,pos=0,shown=-1,snd=-1,t=0,seek=0;
               bool paused=false,time=true,loop=true,mute=false,hide=false;
+              clearUi();
               cpuStartTiming(0); u32 last=0;
               while(1){
                   int k=tick(); u32 now=cpuGetTiming();
@@ -143,11 +277,11 @@ jobs:
                       touchPosition p; touchRead(&p);
                       if(hide) hide=false;
                       else if(p.py<32){
-                          int b=p.px/43;
+                          int b=p.px/42;
                           if(b==0) k|=KEY_START; else if(b==1) time=!time; else if(b==2) loop=!loop;
                           else if(b==3){ mute=!mute; if(snd>=0) soundSetVolume(snd,mute?0:127); }
                           else if(b==4) hide=true; else break;
-                      } else if(p.py>150) seek=(long long)total*p.px/256;
+                      } else if(p.py>136) seek=(long long)total*p.px/256;
                   }
                   if(k&KEY_START){ paused=!paused; seek=pos; }
                   if(pos>=total){ if(loop) seek=0; else { pos=total; if(!paused){ paused=true; seek=total; } } }
@@ -161,13 +295,15 @@ jobs:
                   int f=pos/100; if(f>=(int)h[1]) f=h[1]-1;
                   if(f!=shown){ shown=f; fseek(v,12+f*FB*2,SEEK_SET); fread(frame,2,FB,v); show(frame); }
                   if(++t%6) continue;
+                  if(hide){ clearUi(); continue; }
                   consoleClear();
-                  if(hide) continue;
-                  printf("\n%s TIME%c LOOP%c MUTE%c HIDE BACK\n\n\n %s",paused?"PLAY ":"PAUSE",time?'*':' ',loop?'*':' ',mute?'*':' ',name);
-                  if(time){
-                      printf("\x1b[20;1H%d:%02d / %d:%02d\x1b[22;1H",pos/60000,pos/1000%60,total/60000,total/1000%60);
-                      for(int i=0,n=(long long)pos*30/total;i<30;i++) putchar(i<n?'=':i==n?'O':'-');
-                  }
+                  const char *bn[6]={paused?"PLAY":"STOP","TIME","LOOP","MUTE","HIDE","BACK"};
+                  bool lit[6]={true,time,loop,mute,false,false};
+                  for(int i=0;i<6;i++){ box(i*42+2,2,40,28,lit[i]?RED:CARD); at(i*42/8+1,1,bn[i]); }
+                  box(4,56,248,40,CARD); consoleSetCursor(NULL,2,9); printf("%.28s",name);
+                  box(8,164,240,8,HI);
+                  int w=(long long)pos*232/total; box(8,164,(w&~1)+8,8,RED);
+                  if(time){ consoleSetCursor(NULL,1,18); printf("%d:%02d / %d:%02d",pos/60000,pos/1000%60,total/60000,total/1000%60); }
               }
               cpuEndTiming();
               if(snd>=0) soundKill(snd);
@@ -178,7 +314,7 @@ jobs:
               videoSetMode(MODE_5_2D); vramSetBankA(VRAM_A_MAIN_BG);
               int bg=bgInit(3,BgType_Bmp16,BgSize_B16_128x128,0,0);
               bgSetScale(bg,128,128); bgUpdate(); gfx=bgGetGfxPtr(bg);
-              consoleDemoInit(); soundEnable();
+              uiInit(); soundEnable();
               audio=memalign(32,MAXA); pages=malloc(PAGES*FB*2);
               if(!fatInitDefault()){ printf("No SD card access."); while(1) swiWaitForVBlank(); }
               if(!audio||!pages){ printf("Out of memory."); while(1) swiWaitForVBlank(); }
@@ -192,23 +328,35 @@ jobs:
                   dmaFillHalfWords(BIT(15),gfx,FB*2);
                   int k=0;
                   while(1){
-                      consoleClear();
-                      printf("DSiTube\nA:watch X:animate Y:camera\n\n");
-                      for(int i=sel/18*18;i<n&&i<sel/18*18+18;i++) printf("%c %.28s\n",i==sel?'>':' ',names[i]);
-                      if(!n) printf("No videos yet.");
-                      while(1 && !(k=tick()));
+                      music(true);
+                      title("My videos");
+                      for(int i=sel/7*7,row=0;i<n&&row<7;i++,row++){
+                          box(4,33+row*16,248,14,i==sel?HI:CARD);
+                          consoleSetCursor(NULL,1,4+row*2); printf("%s %.27s",i==sel?">":" ",names[i]);
+                      }
+                      if(!n) at(3,9,"No videos yet. Tap PAINT!");
+                      static const char *bn[5]={"WATCH","PAINT","CAMERA","SHARE","ONLINE"};
+                      static const int bc[5]={RED,PURPLE,BLUE,GREEN,HI},bx[5]={1,7,13,20,26};
+                      for(int i=0;i<5;i++){ box(i*51+2,160,48,30,bc[i]); at(bx[i],21,bn[i]); }
+                      while(!(k=tick()));
+                      if(k&KEY_TOUCH){
+                          static const int bk[5]={KEY_A,KEY_X,KEY_Y,KEY_SELECT,KEY_START};
+                          touchPosition p; touchRead(&p);
+                          if(p.py>=160) k|=bk[p.px/52];
+                          else if(p.py>=32&&p.py<144){ int i=sel/7*7+(p.py-32)/16; if(i<n) sel=i; }
+                      }
                       if(n&&(k&KEY_DOWN)) sel=(sel+1)%n;
                       if(n&&(k&KEY_UP)) sel=(sel+n-1)%n;
-                      if(k&(KEY_A|KEY_X|KEY_Y)) break;
+                      if(k&(KEY_A|KEY_X|KEY_Y|KEY_SELECT|KEY_START)) break;
                   }
-                  if(k&KEY_X) animate(); else if(k&KEY_Y) camera(); else if(n) play(names[sel]);
+                  music(false); if(k&KEY_X){ music(true); animate(); music(false); } else if(k&KEY_Y) camera(); else if(k&KEY_START) online(); else if(n&&(k&KEY_SELECT)) upload(names[sel]); else if(n&&(k&KEY_A)) play(names[sel]);
               }
               return 0;
           }
           EOF
       - name: Build
         run: |
-          docker run --rm -v "$PWD":/work -w /work skylyrac/blocksds:slim-latest bash -c 'cp "$(find /opt -path "*default_makefiles/rom_arm9/Makefile" | head -n 1)" Makefile && make NAME=dsitube GAME_TITLE=DSiTube'
+          docker run --rm -v "$PWD":/work -w /work skylyrac/blocksds:slim-latest bash -c 'cp "$(find /opt -path "*default_makefiles/rom_arm9/Makefile" | head -n 1)" Makefile && make NAME=dsitube GAME_TITLE=DSiTube ARM7ELF="$BLOCKSDS/sys/arm7/main_core/arm7_dswifi_maxmod.elf" LIBS="-ldswifi9 -lnds9" LIBDIRS="$BLOCKSDS/libs/dswifi $BLOCKSDS/libs/libnds"'
       - uses: actions/upload-artifact@v4
         with: {name: dsitube, path: dsitube.nds, if-no-files-found: error}
       - name: Convert video from link
