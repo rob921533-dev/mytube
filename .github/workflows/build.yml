@@ -49,7 +49,8 @@ jobs:
           static void box(int x,int y,int w,int h,int c){
               for(int j=0;j<h;j++){
                   int e=j<h-1-j?j:h-1-j, in=e==0?4:e<3?2:0;
-                  dmaFillHalfWords(c|c<<8,ub+(y+j)*128+(x+in)/2,(w-2*in)&~1);
+                  int len=(w-2*in)&~1;
+                  if(len>0) dmaFillHalfWords(c|c<<8,ub+(y+j)*128+(x+in)/2,len);
               }
           }
           static void cursor(int x,int y){ consoleSetCursor(NULL,x,y); }
@@ -64,17 +65,44 @@ jobs:
               clearUi();
           }
           static void title(const char *t){ clearUi(); box(0,0,256,24,RED); at(1,1,"> DSiTube"); at(31-strlen(t),1,t); consoleSetCursor(NULL,0,4); }
-          static int song=-1,bass=-1;
+          /* calm music: a slow 16 second loop of soft chords, made once at startup */
+          #define MRATE 11025
+          #define MLEN (MRATE*16)
+          static s8 *tune;
+          static int song=-1;
+          /* smooth sine-like wave, -16384..16384 */
+          static int wave(u32 ph){
+              int x=(ph>>16)&32767;
+              int y=(int)(((long long)x*(32768-x))>>14);
+              return (ph>>31)?-y:y;
+          }
+          static void note(int start,int len,int hz10,int vol,int attack){
+              u32 ph=0, step=(u32)(((unsigned long long)hz10<<32)/(MRATE*10));
+              for(int i=0;i<len;i++){
+                  int env=i<attack?i*256/attack:(len-i)*256/(len-attack);
+                  int at=(start+i)%MLEN;
+                  int v=tune[at]+((wave(ph)*env>>8)*vol>>14);
+                  tune[at]=v>127?127:v<-128?-128:v;
+                  ph+=step;
+              }
+          }
+          static void makeTune(void){
+              /* Cmaj7, Am7, Fmaj7, G6 (frequencies x10) */
+              static const int chord[4][4]={{1308,1648,1960,2469},{1100,1308,1648,1960},{873,1100,1308,1648},{980,1235,1470,1648}};
+              static const int lead[8]={6593,5873,5233,6593,5233,4400,4939,5873};
+              memset(tune,0,MLEN);
+              for(int c=0;c<4;c++){
+                  for(int n=0;n<4;n++) note(c*MRATE*4+n*MRATE/8,MRATE*9/2,chord[c][n],17,MRATE);
+                  for(int m=0;m<2;m++) note(c*MRATE*4+MRATE/2+m*MRATE*2,MRATE*2,lead[c*2+m],14,MRATE/20);
+              }
+              DC_FlushRange(tune,MLEN);
+          }
           static void music(bool on){
-              if(on && song<0){ song=soundPlayPSG(DutyCycle_25,2093,38,80); bass=soundPlayPSG(DutyCycle_50,1048,26,48); }
-              if(!on && song>=0){ soundKill(song); soundKill(bass); song=bass=-1; }
+              if(on && song<0 && tune) song=soundPlaySample(tune,SoundFormat_8Bit,MLEN,MRATE,70,64,true,0);
+              if(!on && song>=0){ soundKill(song); song=-1; }
           }
           static int tick(void){
-              static const u16 m[32]={523,659,784,659,880,784,659,587,523,659,784,1047,988,784,659,587,440,523,659,523,698,659,523,494,587,698,880,784,659,587,523,494};
-              static const u16 b[8]={131,131,110,110,87,87,98,98};
-              static int t;
               swiWaitForVBlank(); scanKeys();
-              if(song>=0 && !(++t%12)){ soundSetFreq(song,m[t/12%32]*8); soundSetFreq(bass,b[t/48%8]*8); }
               return keysDown();
           }
           static void msg(const char *s){ consoleClear(); printf("%s\n\nPress A",s); while(1 && !(tick()&KEY_A)); }
@@ -366,6 +394,7 @@ jobs:
               bgSetScale(bg,128,128); bgUpdate(); gfx=bgGetGfxPtr(bg);
               uiInit(); soundEnable();
               audio=memalign(32,MAXA); pages=malloc(PAGES*FB*2);
+              tune=memalign(32,MLEN); if(tune) makeTune();
               if(!fatInitDefault()){ printf("No SD card access."); while(1) swiWaitForVBlank(); }
               if(!audio||!pages){ printf("Out of memory."); while(1) swiWaitForVBlank(); }
               mkdir("/dsitube",0777);
